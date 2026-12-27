@@ -524,6 +524,7 @@ async fn compute_join_and_send(
             params.key_descending,
             params.key_nulls_last,
             params.args.nulls_equal,
+            params.keys_row_encoded,
             morsel_size,
             &mut build_row_offset,
             &mut probe_row_offset,
@@ -1096,5 +1097,474 @@ mod tests {
         let found: usize = partitions.iter().map(|(b, p)| matches(b, p, true)).sum();
         assert_eq!(found, matches(&build, &probe, true));
         assert!(partitions.len() > 2);
+    }
+
+    struct MergeJoinSpec {
+        left_on: Vec<PlSmallStr>,
+        right_on: Vec<PlSmallStr>,
+        tmp_key_col: Option<PlSmallStr>,
+        descending: bool,
+        nulls_last: bool,
+        keys_row_encoded: bool,
+        args: JoinArgs,
+    }
+
+    fn run_merge_join(left: DataFrame, right: DataFrame, spec: MergeJoinSpec) -> DataFrame {
+        use crate::execute::execute_graph;
+        use crate::graph::Graph;
+        use crate::metrics::NodeMetricsRegistry;
+        use crate::nodes::in_memory_sink::InMemorySinkNode;
+
+        let MergeJoinSpec {
+            left_on,
+            right_on,
+            tmp_key_col,
+            descending,
+            nulls_last,
+            keys_row_encoded,
+            args,
+        } = spec;
+        let tmp_left_key_col = tmp_key_col.clone();
+        let tmp_right_key_col = tmp_key_col;
+
+        let left_schema = left.schema().clone();
+        let right_schema = right.schema().clone();
+
+        // Compute output schema matching Polars join output (excluding tmp key columns).
+        let mut output_schema = Schema::default();
+        let should_coalesce = args.should_coalesce();
+        let left_keys_coalesced = should_coalesce && matches!(args.how, JoinType::Right);
+        let right_keys_coalesced = should_coalesce && !left_keys_coalesced;
+        for (name, dtype) in left_schema.iter() {
+            if tmp_left_key_col.as_ref() == Some(name) {
+                continue;
+            }
+            if left_keys_coalesced && left_on.contains(name) {
+                continue;
+            }
+            output_schema.with_column(name.clone(), dtype.clone());
+        }
+        for (name, dtype) in right_schema.iter() {
+            if tmp_right_key_col.as_ref() == Some(name) {
+                continue;
+            }
+            if right_keys_coalesced && right_on.contains(name) {
+                continue;
+            }
+            let out_name = if output_schema.contains(name) {
+                polars_utils::format_pl_smallstr!("{name}{}", args.suffix())
+            } else {
+                name.clone()
+            };
+            output_schema.with_column(out_name, dtype.clone());
+        }
+        let output_schema = Arc::new(output_schema);
+
+        let mut graph = Graph::with_capacity(4);
+        let left_node = graph.add_node(
+            InMemorySourceNode::new(Arc::new(left), MorselSeq::default()),
+            [],
+        );
+        let right_node = graph.add_node(
+            InMemorySourceNode::new(Arc::new(right), MorselSeq::default()),
+            [],
+        );
+        let join_node = graph
+            .try_add_node_with_key(
+                |graph_key| {
+                    let registry = NodeMetricsRegistry {
+                        graph_key,
+                        graph_metrics: None,
+                    };
+                    MergeJoinNode::new(
+                        left_schema,
+                        right_schema,
+                        output_schema.clone(),
+                        None,
+                        left_on,
+                        right_on,
+                        tmp_left_key_col,
+                        tmp_right_key_col,
+                        descending,
+                        nulls_last,
+                        keys_row_encoded,
+                        args,
+                        &registry,
+                    )
+                },
+                [(left_node, 0), (right_node, 0)],
+            )
+            .unwrap();
+        let sink_node = graph.add_node_with_key(
+            |graph_key| {
+                let registry = NodeMetricsRegistry {
+                    graph_key,
+                    graph_metrics: None,
+                };
+                InMemorySinkNode::new(output_schema, &registry)
+            },
+            [(join_node, 0)],
+        );
+        let mut results = execute_graph(&mut graph, None, 1).unwrap();
+        results.remove(sink_node).unwrap()
+    }
+
+    #[test]
+    fn test_merge_join_null_runs_match_in_memory() {
+        use polars_core::chunked_array::ops::row_encode::_get_rows_encoded_ca;
+        use polars_ops::frame::DataFrameJoinOps;
+
+        let base_left_keys: Vec<Option<i64>> = vec![
+            None,
+            None,
+            None,
+            Some(-2),
+            Some(0),
+            Some(0),
+            Some(1),
+            Some(2),
+            Some(5),
+        ];
+        let base_right_keys: Vec<Option<i64>> = vec![
+            None,
+            None,
+            Some(-3),
+            Some(-2),
+            Some(0),
+            Some(2),
+            Some(2),
+            Some(4),
+        ];
+
+        for how in [
+            JoinType::Inner,
+            JoinType::Left,
+            JoinType::Right,
+            JoinType::Full,
+        ] {
+            for maintain_order in [
+                MaintainOrderJoin::None,
+                MaintainOrderJoin::LeftRight,
+                MaintainOrderJoin::RightLeft,
+            ] {
+                for descending in [false, true] {
+                    for nulls_last in [false, true] {
+                        let sort_opts = SortMultipleOptions::new()
+                            .with_order_descending(descending)
+                            .with_nulls_last(nulls_last)
+                            .with_maintain_order(true);
+                        let left = df!(
+                            "k" => &base_left_keys,
+                            "lv" => 0..base_left_keys.len() as i64,
+                        )
+                        .unwrap()
+                        .sort(["k"], sort_opts.clone())
+                        .unwrap();
+                        let right = df!(
+                            "k" => &base_right_keys,
+                            "rv" => 0..base_right_keys.len() as i64,
+                        )
+                        .unwrap()
+                        .sort(["k"], sort_opts)
+                        .unwrap();
+
+                        for nulls_equal in [false, true] {
+                            let mut args = JoinArgs::new(how.clone());
+                            args.nulls_equal = nulls_equal;
+                            args.maintain_order = maintain_order;
+
+                            let expected =
+                                left.join(&right, ["k"], ["k"], args.clone(), None).unwrap();
+                            let actual = run_merge_join(
+                                left.clone(),
+                                right.clone(),
+                                MergeJoinSpec {
+                                    left_on: vec!["k".into()],
+                                    right_on: vec!["k".into()],
+                                    tmp_key_col: None,
+                                    descending,
+                                    nulls_last,
+                                    keys_row_encoded: false,
+                                    args,
+                                },
+                            );
+
+                            if maintain_order != MaintainOrderJoin::None {
+                                assert_eq!(
+                                    actual, expected,
+                                    "single-col mismatch: how={how:?}, order={maintain_order:?}, \
+                                     desc={descending}, nulls_last={nulls_last}, nulls_equal={nulls_equal}"
+                                );
+                            } else {
+                                let all_cols: Vec<_> =
+                                    expected.get_column_names_owned().into_iter().collect();
+                                let sort_all = SortMultipleOptions::default();
+                                assert_eq!(
+                                    actual.sort(&all_cols, sort_all.clone()).unwrap(),
+                                    expected.sort(&all_cols, sort_all).unwrap(),
+                                    "single-col unordered mismatch: how={how:?}, desc={descending}, \
+                                     nulls_last={nulls_last}, nulls_equal={nulls_equal}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Multi-column row-encoded keys with partial nulls (a=val, b=None) and full nulls.
+        let left_a: Vec<Option<i64>> = vec![
+            None,
+            None,
+            Some(-1),
+            Some(0),
+            Some(0),
+            Some(0),
+            Some(1),
+            Some(1),
+            Some(2),
+        ];
+        let left_b: Vec<Option<i64>> = vec![
+            None,
+            Some(1),
+            None,
+            None,
+            Some(0),
+            Some(0),
+            None,
+            Some(0),
+            Some(1),
+        ];
+        let right_a: Vec<Option<i64>> = vec![
+            None,
+            None,
+            Some(-2),
+            Some(-1),
+            Some(0),
+            Some(0),
+            Some(1),
+            Some(1),
+            Some(3),
+        ];
+        let right_b: Vec<Option<i64>> = vec![
+            None,
+            Some(1),
+            Some(0),
+            None,
+            None,
+            Some(0),
+            None,
+            Some(0),
+            Some(0),
+        ];
+
+        for how in [
+            JoinType::Inner,
+            JoinType::Left,
+            JoinType::Right,
+            JoinType::Full,
+        ] {
+            for descending in [false, true] {
+                for nulls_last in [false, true] {
+                    let sort_opts = SortMultipleOptions::new()
+                        .with_order_descending(descending)
+                        .with_nulls_last(nulls_last)
+                        .with_maintain_order(true);
+                    let left = df!(
+                        "a" => &left_a,
+                        "b" => &left_b,
+                        "lv" => 0..left_a.len() as i64,
+                    )
+                    .unwrap()
+                    .sort(["a", "b"], sort_opts.clone())
+                    .unwrap();
+                    let right = df!(
+                        "a" => &right_a,
+                        "b" => &right_b,
+                        "rv" => 0..right_a.len() as i64,
+                    )
+                    .unwrap()
+                    .sort(["a", "b"], sort_opts)
+                    .unwrap();
+
+                    for nulls_equal in [false, true] {
+                        let mut args = JoinArgs::new(how.clone());
+                        args.nulls_equal = nulls_equal;
+                        args.maintain_order = MaintainOrderJoin::LeftRight;
+
+                        let expected = left
+                            .join(&right, ["a", "b"], ["a", "b"], args.clone(), None)
+                            .unwrap();
+
+                        let encode = |df: &DataFrame| -> DataFrame {
+                            let mut df = df.clone();
+                            let key_cols = [
+                                df.column("a").unwrap().clone(),
+                                df.column("b").unwrap().clone(),
+                            ];
+                            let row_key = _get_rows_encoded_ca(
+                                "__row_key".into(),
+                                &key_cols,
+                                &[descending, descending],
+                                &[nulls_last, nulls_last],
+                                !nulls_equal,
+                            )
+                            .unwrap()
+                            .into_column();
+                            df.with_column(row_key).unwrap();
+                            df
+                        };
+
+                        let actual = run_merge_join(
+                            encode(&left),
+                            encode(&right),
+                            MergeJoinSpec {
+                                left_on: vec!["a".into(), "b".into()],
+                                right_on: vec!["a".into(), "b".into()],
+                                tmp_key_col: Some("__row_key".into()),
+                                descending: false,
+                                nulls_last,
+                                keys_row_encoded: true,
+                                args,
+                            },
+                        );
+                        assert_eq!(
+                            actual, expected,
+                            "multi-col mismatch: how={how:?}, desc={descending}, \
+                             nulls_last={nulls_last}, nulls_equal={nulls_equal}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_merge_join_null_run_linear_time() {
+        use polars_core::chunked_array::ops::row_encode::_get_rows_encoded_ca;
+
+        let n = 25_000usize;
+
+        for (how, swap_sides) in [
+            (JoinType::Inner, false),
+            (JoinType::Left, false),
+            (JoinType::Right, true),
+            (JoinType::Full, false),
+        ] {
+            for descending in [false, true] {
+                for nulls_last in [false, true] {
+                    let mut keys: Vec<Option<i64>> = (0..n as i64).map(Some).collect();
+                    keys.push(None);
+                    let mut null_run: Vec<Option<i64>> = if descending {
+                        vec![Some(n as i64 + 2), Some(n as i64 + 1)]
+                    } else {
+                        vec![Some(-2), Some(-1)]
+                    };
+                    null_run.extend(std::iter::repeat_n(None, n));
+
+                    let sort_opts = SortMultipleOptions::new()
+                        .with_order_descending(descending)
+                        .with_nulls_last(nulls_last);
+                    let df_keys = df!("k" => keys)
+                        .unwrap()
+                        .sort(["k"], sort_opts.clone())
+                        .unwrap();
+                    let df_nulls = df!("k" => null_run)
+                        .unwrap()
+                        .sort(["k"], sort_opts)
+                        .unwrap();
+                    let (left, right) = if swap_sides {
+                        (df_nulls, df_keys)
+                    } else {
+                        (df_keys, df_nulls)
+                    };
+
+                    let expected_height = match how {
+                        JoinType::Inner => 0,
+                        JoinType::Left => left.height(),
+                        JoinType::Right => right.height(),
+                        JoinType::Full => left.height() + right.height(),
+                        _ => unreachable!(),
+                    };
+
+                    let mut args = JoinArgs::new(how.clone());
+                    args.nulls_equal = false;
+
+                    let out = run_merge_join(
+                        left,
+                        right,
+                        MergeJoinSpec {
+                            left_on: vec!["k".into()],
+                            right_on: vec!["k".into()],
+                            tmp_key_col: None,
+                            descending,
+                            nulls_last,
+                            keys_row_encoded: false,
+                            args,
+                        },
+                    );
+                    assert_eq!(out.height(), expected_height);
+                }
+            }
+        }
+
+        // Multi-column row-encoded null run (both trailing and interleaved partial nulls).
+        for nulls_last in [false, true] {
+            let mut la: Vec<Option<i64>> = (0..n as i64).map(Some).collect();
+            la.push(None);
+            let mut lb: Vec<Option<i64>> = vec![Some(0); n];
+            lb.push(None);
+
+            let mut ra: Vec<Option<i64>> = vec![Some(-2)];
+            ra.extend(std::iter::repeat_n(Some(-1), n / 2));
+            ra.extend(std::iter::repeat_n(None, n / 2));
+            let mut rb: Vec<Option<i64>> = vec![Some(0)];
+            rb.extend(std::iter::repeat_n(None, n));
+
+            let sort_opts = SortMultipleOptions::new().with_nulls_last(nulls_last);
+            let mut left = df!("a" => la, "b" => lb)
+                .unwrap()
+                .sort(["a", "b"], sort_opts.clone())
+                .unwrap();
+            let mut right = df!("a" => ra, "b" => rb)
+                .unwrap()
+                .sort(["a", "b"], sort_opts)
+                .unwrap();
+
+            for df in [&mut left, &mut right] {
+                let key_cols = [
+                    df.column("a").unwrap().clone(),
+                    df.column("b").unwrap().clone(),
+                ];
+                let row_key = _get_rows_encoded_ca(
+                    "__row_key".into(),
+                    &key_cols,
+                    &[false, false],
+                    &[nulls_last, nulls_last],
+                    true,
+                )
+                .unwrap()
+                .into_column();
+                df.with_column(row_key).unwrap();
+            }
+
+            let mut args = JoinArgs::new(JoinType::Inner);
+            args.nulls_equal = false;
+
+            let out = run_merge_join(
+                left,
+                right,
+                MergeJoinSpec {
+                    left_on: vec!["a".into(), "b".into()],
+                    right_on: vec!["a".into(), "b".into()],
+                    tmp_key_col: Some("__row_key".into()),
+                    descending: false,
+                    nulls_last,
+                    keys_row_encoded: true,
+                    args,
+                },
+            );
+            assert_eq!(out.height(), 0);
+        }
     }
 }

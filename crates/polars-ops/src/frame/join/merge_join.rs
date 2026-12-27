@@ -27,6 +27,7 @@ pub fn match_keys(
     descending: bool,
     nulls_last: bool,
     nulls_equal: bool,
+    keys_row_encoded: bool,
     limit_results: usize,
     build_row_offset: &mut usize,
     probe_row_offset: &mut usize,
@@ -53,6 +54,7 @@ pub fn match_keys(
     }
 
     assert_eq!(build_keys.dtype(), probe_keys.dtype());
+    debug_assert!(!keys_row_encoded || matches!(build_keys.dtype(), DataType::BinaryOffset));
     match build_keys.dtype() {
         dt if dt.is_primitive_numeric() => {
             with_match_physical_numeric_polars_type!(dt, |$T| {
@@ -64,7 +66,25 @@ pub fn match_keys(
         DataType::Boolean => dispatch!(build_keys.bool().unwrap()),
         DataType::String => dispatch!(build_keys.str().unwrap()),
         DataType::Binary => dispatch!(build_keys.binary().unwrap()),
-        DataType::BinaryOffset => dispatch!(build_keys.binary_offset().unwrap()),
+        DataType::BinaryOffset => {
+            if keys_row_encoded && !nulls_equal {
+                match_row_encoded_keys_impl(
+                    build_keys.binary_offset().unwrap(),
+                    probe_keys.binary_offset().unwrap(),
+                    gather_build,
+                    gather_probe,
+                    gather_probe_unmatched,
+                    build_emit_unmatched,
+                    descending,
+                    limit_results,
+                    build_row_offset,
+                    probe_row_offset,
+                    probe_last_matched,
+                )
+            } else {
+                dispatch!(build_keys.binary_offset().unwrap())
+            }
+        },
         #[cfg(feature = "dtype-categorical")]
         DataType::Enum(cats, _) => with_match_categorical_physical_type!(cats.physical(), |$C| {
             type PhysCa = ChunkedArray<<$C as PolarsCategoricalType>::PolarsPhysical>;
@@ -90,64 +110,49 @@ pub fn match_keys(
 }
 
 #[allow(clippy::mut_range_bound, clippy::too_many_arguments)]
-fn match_keys_impl<'a, T: PolarsDataType>(
-    build_keys: &'a ChunkedArray<T>,
-    probe_keys: &'a ChunkedArray<T>,
+fn match_keys_loop<B>(
+    build_len: usize,
+    probe_len: usize,
     gather_build: &mut Vec<IdxSize>,
     gather_probe: &mut Vec<IdxSize>,
     mut gather_probe_unmatched: Option<&mut Vec<IdxSize>>,
     build_emit_unmatched: bool,
-    descending: bool,
-    nulls_last: bool,
-    nulls_equal: bool,
     limit_results: usize,
     build_row_offset: &mut usize,
     probe_row_offset: &mut usize,
     probe_first_unmatched: &mut usize,
-) where
-    T::Physical<'a>: TotalOrd,
-{
+    get_build: impl Fn(usize) -> Option<B>,
+    cmp_probe: impl Fn(&B, usize) -> (Ordering, bool),
+) {
     assert!(gather_build.is_empty());
     assert!(gather_probe.is_empty());
 
-    let build_key = build_keys.downcast_as_array();
-    let probe_key = probe_keys.downcast_as_array();
-
-    while *build_row_offset < build_key.len() {
+    while *build_row_offset < build_len {
         if gather_build.len() >= limit_results {
             return;
         }
 
-        let build_keyval = unsafe { build_key.get_unchecked(*build_row_offset) };
         let mut build_keyval_matched = false;
 
-        if nulls_equal || build_keyval.is_some() {
-            for probe_idx in *probe_row_offset..probe_key.len() {
-                let probe_keyval = unsafe { probe_key.get_unchecked(probe_idx) };
-
-                // Row-encoded keys are null wherever any key column is null, so a null probe
-                // key has no place in the order.
-                if !nulls_equal && probe_keyval.is_none() {
-                    continue;
-                }
-                let ord = reorder_cmp(
-                    TotalOrdWrap::wrap_ref(&build_keyval),
-                    TotalOrdWrap::wrap_ref(&probe_keyval),
-                    descending,
-                    nulls_last,
-                );
+        if let Some(build_keyval) = get_build(*build_row_offset) {
+            for probe_idx in *probe_row_offset..probe_len {
+                let (ord, probe_can_match) = cmp_probe(&build_keyval, probe_idx);
 
                 match ord {
                     Ordering::Equal => {
-                        if let Some(probe_unmatched) = gather_probe_unmatched.as_mut() {
-                            // All probe keys up to and *excluding* this matched key are unmatched
-                            probe_unmatched
-                                .extend(*probe_first_unmatched as IdxSize..probe_idx as IdxSize);
-                            *probe_first_unmatched = (*probe_first_unmatched).max(probe_idx + 1);
+                        if probe_can_match {
+                            if let Some(probe_unmatched) = gather_probe_unmatched.as_mut() {
+                                // All probe keys up to and *excluding* this matched key are unmatched
+                                probe_unmatched.extend(
+                                    *probe_first_unmatched as IdxSize..probe_idx as IdxSize,
+                                );
+                                *probe_first_unmatched =
+                                    (*probe_first_unmatched).max(probe_idx + 1);
+                            }
+                            gather_build.push(*build_row_offset as IdxSize);
+                            gather_probe.push(probe_idx as IdxSize);
+                            build_keyval_matched = true;
                         }
-                        gather_build.push(*build_row_offset as IdxSize);
-                        gather_probe.push(probe_idx as IdxSize);
-                        build_keyval_matched = true;
                     },
                     Ordering::Greater => {
                         if let Some(probe_unmatched) = gather_probe_unmatched.as_mut() {
@@ -171,10 +176,106 @@ fn match_keys_impl<'a, T: PolarsDataType>(
         *build_row_offset += 1;
     }
     if let Some(probe_unmatched) = gather_probe_unmatched {
-        probe_unmatched.extend(*probe_first_unmatched as IdxSize..probe_key.len() as IdxSize);
-        *probe_first_unmatched = probe_key.len();
+        probe_unmatched.extend(*probe_first_unmatched as IdxSize..probe_len as IdxSize);
+        *probe_first_unmatched = probe_len;
     }
-    *probe_row_offset = probe_key.len();
+    *probe_row_offset = probe_len;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn match_keys_impl<'a, T: PolarsDataType>(
+    build_keys: &'a ChunkedArray<T>,
+    probe_keys: &'a ChunkedArray<T>,
+    gather_build: &mut Vec<IdxSize>,
+    gather_probe: &mut Vec<IdxSize>,
+    gather_probe_unmatched: Option<&mut Vec<IdxSize>>,
+    build_emit_unmatched: bool,
+    descending: bool,
+    nulls_last: bool,
+    nulls_equal: bool,
+    limit_results: usize,
+    build_row_offset: &mut usize,
+    probe_row_offset: &mut usize,
+    probe_first_unmatched: &mut usize,
+) where
+    T::Physical<'a>: TotalOrd,
+{
+    let build_key = build_keys.downcast_as_array();
+    let probe_key = probe_keys.downcast_as_array();
+
+    match_keys_loop(
+        build_key.len(),
+        probe_key.len(),
+        gather_build,
+        gather_probe,
+        gather_probe_unmatched,
+        build_emit_unmatched,
+        limit_results,
+        build_row_offset,
+        probe_row_offset,
+        probe_first_unmatched,
+        |build_idx| {
+            let build_keyval = unsafe { build_key.get_unchecked(build_idx) };
+            (nulls_equal || build_keyval.is_some()).then_some(build_keyval)
+        },
+        |build_keyval, probe_idx| {
+            let probe_keyval = unsafe { probe_key.get_unchecked(probe_idx) };
+            let ord = reorder_cmp(
+                TotalOrdWrap::wrap_ref(build_keyval),
+                TotalOrdWrap::wrap_ref(&probe_keyval),
+                descending,
+                nulls_last,
+            );
+            // When `!nulls_equal`, `build_keyval` is `Some`, so `None` probe keys never compare `Equal`.
+            (ord, true)
+        },
+    );
+}
+
+/// Matches multi-column row-encoded keys with `nulls_equal = false`.
+///
+/// Row-encoded keys are marked null wherever any key column is null, while their
+/// underlying bytes remain sorted in key order. Comparing bytes past validity
+/// advances past or breaks at null runs in linear time.
+#[allow(clippy::too_many_arguments)]
+fn match_row_encoded_keys_impl(
+    build_keys: &BinaryOffsetChunked,
+    probe_keys: &BinaryOffsetChunked,
+    gather_build: &mut Vec<IdxSize>,
+    gather_probe: &mut Vec<IdxSize>,
+    gather_probe_unmatched: Option<&mut Vec<IdxSize>>,
+    build_emit_unmatched: bool,
+    descending: bool,
+    limit_results: usize,
+    build_row_offset: &mut usize,
+    probe_row_offset: &mut usize,
+    probe_first_unmatched: &mut usize,
+) {
+    let build_key = build_keys.downcast_as_array();
+    let probe_key = probe_keys.downcast_as_array();
+
+    match_keys_loop(
+        build_key.len(),
+        probe_key.len(),
+        gather_build,
+        gather_probe,
+        gather_probe_unmatched,
+        build_emit_unmatched,
+        limit_results,
+        build_row_offset,
+        probe_row_offset,
+        probe_first_unmatched,
+        |build_idx| unsafe { build_key.get_unchecked(build_idx) },
+        |build_bytes, probe_idx| {
+            let probe_bytes = unsafe { probe_key.value_unchecked(probe_idx) };
+            let mut ord = build_bytes.cmp(&probe_bytes);
+            if descending {
+                ord = ord.reverse();
+            }
+            let probe_can_match = ord.is_eq() && !unsafe { probe_key.is_null_unchecked(probe_idx) };
+            (ord, probe_can_match)
+        },
+    );
 }
 
 #[allow(clippy::mut_range_bound, clippy::too_many_arguments)]
@@ -489,5 +590,487 @@ mod tests {
         .unwrap();
 
         assert_eq!(result, df!("a" => [7, 10], "b" => [7, 10]).unwrap());
+    }
+
+    struct MatchKeysOpts {
+        build_emit_unmatched: bool,
+        probe_emit_unmatched: bool,
+        descending: bool,
+        nulls_last: bool,
+        nulls_equal: bool,
+        keys_row_encoded: bool,
+        limit_results: usize,
+    }
+
+    fn run_match_keys_all(
+        build_keys: &Series,
+        probe_keys: &Series,
+        opts: MatchKeysOpts,
+    ) -> (Vec<(IdxSize, IdxSize)>, Vec<IdxSize>) {
+        let mut all_pairs = Vec::new();
+        let mut gather_build = Vec::new();
+        let mut gather_probe = Vec::new();
+        let mut probe_unmatched = Vec::new();
+        let mut build_row_offset = 0;
+        let mut probe_row_offset = 0;
+        let mut probe_last_matched = 0;
+
+        while build_row_offset < build_keys.len() || probe_row_offset < probe_keys.len() {
+            gather_build.clear();
+            gather_probe.clear();
+            match_keys(
+                build_keys,
+                probe_keys,
+                &mut gather_build,
+                &mut gather_probe,
+                opts.probe_emit_unmatched.then_some(&mut probe_unmatched),
+                opts.build_emit_unmatched,
+                opts.descending,
+                opts.nulls_last,
+                opts.nulls_equal,
+                opts.keys_row_encoded,
+                opts.limit_results,
+                &mut build_row_offset,
+                &mut probe_row_offset,
+                &mut probe_last_matched,
+            );
+            all_pairs.extend(
+                gather_build
+                    .iter()
+                    .copied()
+                    .zip(gather_probe.iter().copied()),
+            );
+        }
+
+        (all_pairs, probe_unmatched)
+    }
+
+    fn reference_match_keys<K>(
+        build: &[K],
+        probe: &[K],
+        keys_match: impl Fn(&K, &K) -> bool,
+        build_emit_unmatched: bool,
+        probe_emit_unmatched: bool,
+    ) -> (Vec<(IdxSize, IdxSize)>, Vec<IdxSize>) {
+        let mut pairs = Vec::new();
+        let mut probe_matched = vec![false; probe.len()];
+        for (bi, b) in build.iter().enumerate() {
+            let mut matched = false;
+            for (pi, p) in probe.iter().enumerate() {
+                if keys_match(b, p) {
+                    pairs.push((bi as IdxSize, pi as IdxSize));
+                    probe_matched[pi] = true;
+                    matched = true;
+                }
+            }
+            if build_emit_unmatched && !matched {
+                pairs.push((bi as IdxSize, IdxSize::MAX));
+            }
+        }
+        let unmatched_probe = if probe_emit_unmatched {
+            probe_matched
+                .iter()
+                .enumerate()
+                .filter_map(|(pi, &m)| (!m).then_some(pi as IdxSize))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        (pairs, unmatched_probe)
+    }
+
+    #[test]
+    fn match_keys_single_col_matches_reference() {
+        type KeySlice<'a> = &'a [Option<i64>];
+        let cases: &[(KeySlice<'_>, KeySlice<'_>)] = &[
+            (
+                &[None, None, Some(-2), Some(0), Some(0), Some(2), Some(5)],
+                &[None, Some(-3), Some(-2), Some(0), Some(1), Some(2), Some(2)],
+            ),
+            (
+                &[Some(0), Some(1), Some(2), None],
+                &[Some(-2), Some(-1), None, None, None],
+            ),
+            (&[None, None], &[None, None, None]),
+            (&[None, None], &[Some(1), Some(2)]),
+            (&[Some(1), Some(2)], &[None, None]),
+            (&[], &[None, Some(1)]),
+            (&[None, Some(1)], &[]),
+        ];
+
+        for &(raw_build, raw_probe) in cases {
+            for descending in [false, true] {
+                for nulls_last in [false, true] {
+                    let mut build = raw_build.to_vec();
+                    let mut probe = raw_probe.to_vec();
+                    build.sort_by(|a, b| {
+                        reorder_cmp(
+                            TotalOrdWrap::wrap_ref(a),
+                            TotalOrdWrap::wrap_ref(b),
+                            descending,
+                            nulls_last,
+                        )
+                    });
+                    probe.sort_by(|a, b| {
+                        reorder_cmp(
+                            TotalOrdWrap::wrap_ref(a),
+                            TotalOrdWrap::wrap_ref(b),
+                            descending,
+                            nulls_last,
+                        )
+                    });
+                    let build_s = Series::new("k".into(), &build);
+                    let probe_s = Series::new("k".into(), &probe);
+
+                    for nulls_equal in [false, true] {
+                        for build_emit_unmatched in [false, true] {
+                            for probe_emit_unmatched in [false, true] {
+                                let expected = reference_match_keys(
+                                    &build,
+                                    &probe,
+                                    |b, p| b == p && (nulls_equal || b.is_some()),
+                                    build_emit_unmatched,
+                                    probe_emit_unmatched,
+                                );
+                                for limit in [1, 3, 100] {
+                                    let actual = run_match_keys_all(
+                                        &build_s,
+                                        &probe_s,
+                                        MatchKeysOpts {
+                                            build_emit_unmatched,
+                                            probe_emit_unmatched,
+                                            descending,
+                                            nulls_last,
+                                            nulls_equal,
+                                            keys_row_encoded: false,
+                                            limit_results: limit,
+                                        },
+                                    );
+                                    assert_eq!(
+                                        actual, expected,
+                                        "mismatch for desc={descending}, nulls_last={nulls_last}, \
+                                         nulls_equal={nulls_equal}, build_unm={build_emit_unmatched}, \
+                                         probe_unm={probe_emit_unmatched}, limit={limit}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn match_keys_row_encoded_multi_col_matches_reference() {
+        use polars_core::chunked_array::ops::row_encode::_get_rows_encoded_ca;
+
+        let raw_build: Vec<(Option<i64>, Option<i64>)> = vec![
+            (None, None),
+            (None, Some(1)),
+            (Some(-1), None),
+            (Some(0), None),
+            (Some(0), Some(0)),
+            (Some(0), Some(0)),
+            (Some(1), Some(0)),
+            (Some(1), None),
+            (Some(2), Some(1)),
+        ];
+        let raw_probe: Vec<(Option<i64>, Option<i64>)> = vec![
+            (None, None),
+            (None, None),
+            (None, Some(1)),
+            (Some(-2), Some(0)),
+            (Some(-1), None),
+            (Some(-1), None),
+            (Some(0), None),
+            (Some(0), None),
+            (Some(0), Some(0)),
+            (Some(1), None),
+            (Some(1), Some(0)),
+            (Some(1), Some(0)),
+            (Some(3), Some(0)),
+        ];
+
+        for desc_a in [false, true] {
+            for desc_b in [false, true] {
+                for nl_a in [false, true] {
+                    for nl_b in [false, true] {
+                        let cmp_pair =
+                            |x: &(Option<i64>, Option<i64>), y: &(Option<i64>, Option<i64>)| {
+                                reorder_cmp(
+                                    TotalOrdWrap::wrap_ref(&x.0),
+                                    TotalOrdWrap::wrap_ref(&y.0),
+                                    desc_a,
+                                    nl_a,
+                                )
+                                .then_with(|| {
+                                    reorder_cmp(
+                                        TotalOrdWrap::wrap_ref(&x.1),
+                                        TotalOrdWrap::wrap_ref(&y.1),
+                                        desc_b,
+                                        nl_b,
+                                    )
+                                })
+                            };
+                        let mut build = raw_build.clone();
+                        let mut probe = raw_probe.clone();
+                        build.sort_by(cmp_pair);
+                        probe.sort_by(cmp_pair);
+
+                        let encode = |rows: &[(Option<i64>, Option<i64>)],
+                                      propagate_nulls: bool| {
+                            let a: Vec<_> = rows.iter().map(|r| r.0).collect();
+                            let b: Vec<_> = rows.iter().map(|r| r.1).collect();
+                            let cols = [Column::new("a".into(), a), Column::new("b".into(), b)];
+                            _get_rows_encoded_ca(
+                                "k".into(),
+                                &cols,
+                                &[desc_a, desc_b],
+                                &[nl_a, nl_b],
+                                propagate_nulls,
+                            )
+                            .unwrap()
+                            .into_series()
+                        };
+
+                        for nulls_equal in [false, true] {
+                            let build_s = encode(&build, !nulls_equal);
+                            let probe_s = encode(&probe, !nulls_equal);
+                            for build_emit_unmatched in [false, true] {
+                                for probe_emit_unmatched in [false, true] {
+                                    let expected = reference_match_keys(
+                                        &build,
+                                        &probe,
+                                        |b, p| {
+                                            b == p
+                                                && (nulls_equal || (b.0.is_some() && b.1.is_some()))
+                                        },
+                                        build_emit_unmatched,
+                                        probe_emit_unmatched,
+                                    );
+                                    for limit in [1, 3, 100] {
+                                        let actual = run_match_keys_all(
+                                            &build_s,
+                                            &probe_s,
+                                            MatchKeysOpts {
+                                                build_emit_unmatched,
+                                                probe_emit_unmatched,
+                                                descending: false,
+                                                nulls_last: nl_a,
+                                                nulls_equal,
+                                                keys_row_encoded: true,
+                                                limit_results: limit,
+                                            },
+                                        );
+                                        assert_eq!(
+                                            actual, expected,
+                                            "row-encoded mismatch for desc=({desc_a},{desc_b}), \
+                                             nl=({nl_a},{nl_b}), nulls_equal={nulls_equal}, \
+                                             build_unm={build_emit_unmatched}, \
+                                             probe_unm={probe_emit_unmatched}, limit={limit}"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn match_keys_null_run_linear_time() {
+        use std::cell::Cell;
+
+        use polars_core::chunked_array::ops::row_encode::_get_rows_encoded_ca;
+
+        let n = 25_000usize;
+
+        for descending in [false, true] {
+            for nulls_last in [false, true] {
+                let mut build: Vec<Option<i64>> = (0..n as i64).map(Some).collect();
+                build.push(None);
+                let mut probe: Vec<Option<i64>> = if descending {
+                    vec![Some(n as i64 + 2), Some(n as i64 + 1)]
+                } else {
+                    vec![Some(-2), Some(-1)]
+                };
+                probe.extend(std::iter::repeat_n(None, n));
+
+                let cmp = |a: &Option<i64>, b: &Option<i64>| {
+                    reorder_cmp(
+                        TotalOrdWrap::wrap_ref(a),
+                        TotalOrdWrap::wrap_ref(b),
+                        descending,
+                        nulls_last,
+                    )
+                };
+                build.sort_by(cmp);
+                probe.sort_by(cmp);
+
+                let build_s = Series::new("k".into(), &build);
+                let probe_s = Series::new("k".into(), &probe);
+
+                // Deterministic linear-work proof: count inner probe comparisons directly.
+                let comparisons = Cell::new(0usize);
+                let build_arr = build_s.i64().unwrap().downcast_as_array();
+                let probe_arr = probe_s.i64().unwrap().downcast_as_array();
+                let (mut gb, mut gp, mut pu) = (Vec::new(), Vec::new(), Vec::new());
+                let (mut bo, mut po, mut pfu) = (0, 0, 0);
+                match_keys_loop(
+                    build_arr.len(),
+                    probe_arr.len(),
+                    &mut gb,
+                    &mut gp,
+                    Some(&mut pu),
+                    false,
+                    100_000,
+                    &mut bo,
+                    &mut po,
+                    &mut pfu,
+                    |build_idx| {
+                        let build_keyval = unsafe { build_arr.get_unchecked(build_idx) };
+                        build_keyval.is_some().then_some(build_keyval)
+                    },
+                    |build_keyval, probe_idx| {
+                        comparisons.set(comparisons.get() + 1);
+                        let probe_keyval = unsafe { probe_arr.get_unchecked(probe_idx) };
+                        let ord = reorder_cmp(
+                            TotalOrdWrap::wrap_ref(build_keyval),
+                            TotalOrdWrap::wrap_ref(&probe_keyval),
+                            descending,
+                            nulls_last,
+                        );
+                        (ord, true)
+                    },
+                );
+                assert!(gb.is_empty());
+                assert_eq!(pu.len(), probe.len());
+                assert!(
+                    comparisons.get() <= build.len() + probe.len(),
+                    "single-col null run exceeded linear comparisons (desc={descending}, nulls_last={nulls_last}): {} > {}",
+                    comparisons.get(),
+                    build.len() + probe.len()
+                );
+
+                let (pairs, unmatched) = run_match_keys_all(
+                    &build_s,
+                    &probe_s,
+                    MatchKeysOpts {
+                        build_emit_unmatched: false,
+                        probe_emit_unmatched: true,
+                        descending,
+                        nulls_last,
+                        nulls_equal: false,
+                        keys_row_encoded: false,
+                        limit_results: 100_000,
+                    },
+                );
+                assert!(pairs.is_empty());
+                assert_eq!(unmatched.len(), probe.len());
+            }
+        }
+
+        // Multi-column row-encoded keys with trailing (None, None) and interleaved partial-null runs.
+        for nulls_last in [false, true] {
+            let mut ba: Vec<Option<i64>> = (0..n as i64).map(Some).collect();
+            ba.push(None);
+            let mut bb: Vec<Option<i64>> = vec![Some(0); n];
+            bb.push(None);
+
+            // Interleaved partial nulls (-1, None) * (n/2) plus (None, None) * (n/2)
+            let mut pa: Vec<Option<i64>> = vec![Some(-2)];
+            pa.extend(std::iter::repeat_n(Some(-1), n / 2));
+            pa.extend(std::iter::repeat_n(None, n / 2));
+            let mut pb: Vec<Option<i64>> = vec![Some(0)];
+            pb.extend(std::iter::repeat_n(None, n));
+
+            let sort_pairs = |a: Vec<Option<i64>>, b: Vec<Option<i64>>| {
+                let mut pairs: Vec<_> = a.into_iter().zip(b).collect();
+                pairs.sort_by(|x, y| {
+                    reorder_cmp(
+                        TotalOrdWrap::wrap_ref(&x.0),
+                        TotalOrdWrap::wrap_ref(&y.0),
+                        false,
+                        nulls_last,
+                    )
+                    .then_with(|| {
+                        reorder_cmp(
+                            TotalOrdWrap::wrap_ref(&x.1),
+                            TotalOrdWrap::wrap_ref(&y.1),
+                            false,
+                            nulls_last,
+                        )
+                    })
+                });
+                let (sa, sb): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
+                let cols = [Column::new("a".into(), sa), Column::new("b".into(), sb)];
+                _get_rows_encoded_ca(
+                    "k".into(),
+                    &cols,
+                    &[false, false],
+                    &[nulls_last, nulls_last],
+                    true,
+                )
+                .unwrap()
+                .into_series()
+            };
+
+            let build_s = sort_pairs(ba, bb);
+            let probe_s = sort_pairs(pa, pb);
+
+            let comparisons = Cell::new(0usize);
+            let build_arr = build_s.binary_offset().unwrap().downcast_as_array();
+            let probe_arr = probe_s.binary_offset().unwrap().downcast_as_array();
+            let (mut gb, mut gp, mut pu) = (Vec::new(), Vec::new(), Vec::new());
+            let (mut bo, mut po, mut pfu) = (0, 0, 0);
+            match_keys_loop(
+                build_arr.len(),
+                probe_arr.len(),
+                &mut gb,
+                &mut gp,
+                Some(&mut pu),
+                false,
+                100_000,
+                &mut bo,
+                &mut po,
+                &mut pfu,
+                |build_idx| unsafe { build_arr.get_unchecked(build_idx) },
+                |build_bytes, probe_idx| {
+                    comparisons.set(comparisons.get() + 1);
+                    let probe_bytes = unsafe { probe_arr.value_unchecked(probe_idx) };
+                    let ord = build_bytes.cmp(&probe_bytes);
+                    let probe_can_match =
+                        ord.is_eq() && !unsafe { probe_arr.is_null_unchecked(probe_idx) };
+                    (ord, probe_can_match)
+                },
+            );
+            assert!(gb.is_empty());
+            assert_eq!(pu.len(), probe_s.len());
+            assert!(
+                comparisons.get() <= build_s.len() + probe_s.len(),
+                "multi-col row-encoded null run exceeded linear comparisons (nulls_last={nulls_last}): {} > {}",
+                comparisons.get(),
+                build_s.len() + probe_s.len()
+            );
+
+            let (pairs, unmatched) = run_match_keys_all(
+                &build_s,
+                &probe_s,
+                MatchKeysOpts {
+                    build_emit_unmatched: false,
+                    probe_emit_unmatched: true,
+                    descending: false,
+                    nulls_last,
+                    nulls_equal: false,
+                    keys_row_encoded: true,
+                    limit_results: 100_000,
+                },
+            );
+            assert!(pairs.is_empty());
+            assert_eq!(unmatched.len(), probe_s.len());
+        }
     }
 }
